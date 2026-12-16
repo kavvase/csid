@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from itertools import combinations
 from typing import cast
 
 import numpy as np
@@ -12,7 +11,7 @@ from .contrasts import ContrastMatrix
 from .counts import SizeStratifiedCounts
 from .data import SparseBasketDataset
 from .estimator import CSIDFit, fit_csid
-from .keys import as_pair, as_triple, triple_key
+from .keys import as_pair, as_triple, pair_key, triple_key
 from .stats import pearson_spearman
 
 
@@ -71,9 +70,9 @@ def corrected_pair_fit(
     block_size: int = 50_000,
     gauge_weights: np.ndarray | None = None,
 ) -> CorrectionResult:
-    """Remove estimated triple terms from the pair 11 cells and refit CSID-2."""
+    """Reweight pair 11 cells by estimated triple terms and refit CSID-2."""
 
-    pair_index = {as_pair(pair): q for q, pair in enumerate(counts.pair_candidates)}
+    pair_index = {pair_key(i, j): q for q, (i, j) in enumerate(counts.pair_candidates)}
     theta = _theta_map(triple_fit, theta_override)
     incidence: list[list[tuple[int, float]]] = [[] for _ in range(len(counts.pair_candidates))]
     for triple, value in theta.items():
@@ -83,32 +82,29 @@ def corrected_pair_fit(
             ((i, k), j),
             ((j, k), i),
         ):
-            q = pair_index.get(as_pair(pair))
+            q = pair_index.get(pair_key(*pair))
             if q is not None and value != 0:
                 incidence[q].append((int(moderator), float(value)))
 
     R = counts.max_basket_size + 1
     corrected_n11 = np.zeros((len(counts.pair_candidates), R), dtype=float)
-    candidate_items = set(np.asarray(counts.pair_candidates, dtype=np.int32).ravel().tolist())
-    for items in dataset.iter_baskets():
-        m = len(items)
-        if m < 2:
-            continue
-        r = m - 2
-        if r >= R:
-            continue
-        item_set = set(map(int, items))
-        present_candidates = [item for item in item_set if item in candidate_items]
-        for a, b in combinations(present_candidates, 2):
-            pair = as_pair((int(a), int(b)))
-            q = pair_index.get(pair)
-            if q is None:
-                continue
-            g = 0.0
-            for moderator, value in incidence[q]:
-                if moderator in item_set:
-                    g += value
-            corrected_n11[q, r] += float(np.exp(-np.clip(g, -float(exponent_clip), float(exponent_clip))))
+    # Intersect the two incidence columns so every joint occurrence enters
+    # exactly once, regardless of pair order or the other items in the basket.
+    by_item = dataset.X.tocsc()
+    item_rows = np.split(by_item.indices, by_item.indptr[1:-1])
+    rest_sizes = dataset.basket_sizes - 2
+    for q, (i, j) in enumerate(counts.pair_candidates):
+        rows = np.intersect1d(item_rows[i], item_rows[j], assume_unique=True)
+        rows = rows[rest_sizes[rows] < R]
+        log_weights = np.zeros(len(rows))
+        for moderator, value in incidence[q]:
+            _, basket_positions, _ = np.intersect1d(rows, item_rows[moderator], assume_unique=True, return_indices=True)
+            log_weights[basket_positions] -= value
+        corrected_n11[q] = np.bincount(
+            rest_sizes[rows],
+            weights=np.exp(np.clip(log_weights, -exponent_clip, exponent_clip)),
+            minlength=R,
+        )
 
     Q = len(counts.pair_candidates)
     lambda_hat = np.zeros((Q, R), dtype=float)
@@ -141,7 +137,7 @@ def corrected_pair_fit(
             ridge=ridge,
             block_size=block_size,
             gauge_weights=(
-                np.asarray(raw_pair_fit.mu, dtype=float)
+                np.asarray(raw_pair_fit.gauge_weights, dtype=float)
                 if gauge_weights is None
                 else np.asarray(gauge_weights, dtype=float)
             ),
@@ -156,10 +152,10 @@ def pair_correction_table(
     *,
     category_names: Sequence[str],
 ) -> pd.DataFrame:
-    corrected_index = {as_pair(pair): q for q, pair in enumerate(corrected_fit.candidates)}
+    corrected_index = {pair_key(i, j): q for q, (i, j) in enumerate(corrected_fit.candidates)}
     rows: list[dict[str, object]] = []
     for q, pair in enumerate(raw_fit.candidates):
-        key = as_pair(pair)
+        key = pair_key(*as_pair(pair))
         qc = corrected_index.get(key)
         if qc is None:
             continue
@@ -180,11 +176,11 @@ def pair_correction_table(
 
 
 def correction_delta(raw_fit: CSIDFit, corrected_fit: CSIDFit) -> tuple[list[tuple[int, int]], np.ndarray]:
-    corrected_index = {as_pair(pair): q for q, pair in enumerate(corrected_fit.candidates)}
+    corrected_index = {pair_key(i, j): q for q, (i, j) in enumerate(corrected_fit.candidates)}
     keys: list[tuple[int, int]] = []
     values: list[float] = []
     for q, pair in enumerate(raw_fit.candidates):
-        key = as_pair(pair)
+        key = pair_key(*as_pair(pair))
         qc = corrected_index.get(key)
         if qc is not None:
             keys.append(key)
@@ -207,7 +203,7 @@ def correction_transfer_summary(
     min_rest_size: int,
     ridge2: float,
 ) -> pd.DataFrame:
-    """Correlate H1->H2 pair corrections with H2 and full-data references."""
+    """Compare corrections, inheriting the common H1 gauge from the raw fits."""
 
     full_corrected = corrected_pair_fit(
         full_dataset,

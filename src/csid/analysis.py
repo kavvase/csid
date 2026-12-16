@@ -6,7 +6,7 @@ for the full sample and the H1/H2 split.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
 
@@ -243,3 +243,39 @@ def fit_periods(
         gauge_weights3=h1_fit.fit3.gauge_weights,
     )
     return DatasetAnalysis(dataset, h1, h2, full, full_evaluation_fit, h1_fit, h2_fit)
+
+
+def refit_periods(
+    analysis: DatasetAnalysis,
+    *,
+    config: AnalysisConfig,
+    cache_dir: str | Path,
+) -> DatasetAnalysis:
+    """Refit a sensitivity setting on the existing baskets, counts and candidates."""
+
+    def refit(previous: FitBundle, label: str, reference: FitBundle | None = None) -> FitBundle:
+        started = perf_counter()
+        contrast2, contrast3, fit2, fit3 = _fit_from_counts(
+            previous.counts,
+            config=config,
+            cache_dir=Path(cache_dir) / label,
+            gauge_weights2=reference.fit2.gauge_weights if reference is not None else None,
+            gauge_weights3=reference.fit3.gauge_weights if reference is not None else None,
+        )
+        return replace(
+            previous,
+            contrast2=contrast2,
+            contrast3=contrast3,
+            fit2=fit2,
+            fit3=fit3,
+            elapsed_seconds=perf_counter() - started,
+        )
+
+    h1 = refit(analysis.h1_fit, "h1")
+    return replace(
+        analysis,
+        full=refit(analysis.full, "full"),
+        full_evaluation_fit=refit(analysis.full_evaluation_fit, "full-evaluation", h1),
+        h1_fit=h1,
+        h2_fit=refit(analysis.h2_fit, "h2", h1),
+    )

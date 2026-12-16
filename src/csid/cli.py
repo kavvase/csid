@@ -8,7 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
-from .analysis import AnalysisConfig
+from .analysis import AnalysisConfig, refit_periods
+from .centering_validation import run_centering_validation
 from .data import (
     default_cj_category_file,
     load_complete_journey,
@@ -19,17 +20,13 @@ from .data import (
 )
 from .figures import build_paper_outputs
 from .paper import ItemUniverseAuditOptions, PaperConfig, run_dataset, run_item_universe_audit
-from .robustness import (
-    run_sensitivity_scenario,
-    summarize_sensitivity_analysis,
-    write_sensitivity_results,
-)
+from .robustness import summarize_sensitivity_analysis, write_sensitivity_results
 from .synthetic import (
     cardinality_confounding_experiment,
     plot_cardinality_confounding,
     plot_synthetic_detection_power,
     randomized_triple_power_experiment,
-    saturation_deprojection_experiment,
+    saturation_recovery_experiment,
 )
 
 
@@ -148,8 +145,10 @@ def run_synthetic(args: argparse.Namespace) -> None:
             "min_rest_size": 1,
         },
         "saturation": {
-            "baskets": args.saturation_baskets,
-            "seed": args.saturation_seed,
+            "baskets_per_sample": args.saturation_baskets,
+            "replicates": args.saturation_replicates,
+            "train_seed": args.saturation_seed,
+            "evaluation_seed": args.saturation_evaluation_seed,
             "csid_epsilon": 0.5,
             "csid_ridge2": 1.0,
             "csid_ridge3": 1.0,
@@ -180,12 +179,16 @@ def run_synthetic(args: argparse.Namespace) -> None:
     summary.to_csv(output / "detection_summary.csv", index=False)
     plot_synthetic_detection_power(summary, output / "synthetic_detection_power.png")
     plot_synthetic_detection_power(summary, output / "synthetic_detection_power.pdf")
-    saturation, detail = saturation_deprojection_experiment(
+    saturation, detail, paired = saturation_recovery_experiment(
         n_samples=args.saturation_baskets,
+        replicates=args.saturation_replicates,
         seed=args.saturation_seed,
+        evaluation_seed=args.saturation_evaluation_seed,
     )
     saturation.to_csv(output / "saturation_summary.csv", index=False)
-    detail.to_csv(output / "saturation_detail.csv", index=False)
+    detail.to_csv(output / "saturation_replicates.csv", index=False)
+    paired.to_csv(output / "saturation_paired_differences.csv", index=False)
+    run_centering_validation(output / "centering_validation")
     text = [
         "# Synthetic validation summary",
         "",
@@ -205,6 +208,12 @@ def run_synthetic(args: argparse.Namespace) -> None:
         "",
         saturation.to_markdown(index=False, floatfmt=".4g"),
         "",
+        paired.to_markdown(index=False, floatfmt=".4g"),
+        "",
+        "## Centered-baseline validation",
+        "",
+        "[Population and finite-sample results](centering_validation/)",
+        "",
     ]
     (output / "summary.md").write_text("\n".join(text), encoding="utf-8")
 
@@ -220,7 +229,20 @@ def run_universe(args: argparse.Namespace) -> None:
     run_item_universe_audit(
         args.output,
         resolve_dataset_root(args.data_root, "instacart"),
-        config=_paper_config(args, triple_min_count=args.triple_min_count),
+        config=PaperConfig(
+            analysis=AnalysisConfig(
+                triple_min_count=args.triple_min_count,
+                epsilon=args.epsilon,
+                ridge2=args.ridge2,
+                ridge3=args.ridge3,
+                min_rest_size=args.min_rest_size,
+                memory_limit_mb=args.memory_limit_mb,
+                block_size=args.block_size,
+            ),
+            ccc_thresholds=_floats(args.ccc_thresholds),
+            primary_z=args.primary_z,
+            seed=args.seed,
+        ),
         options=ItemUniverseAuditOptions(
             n_users=args.n_users,
             focus_n=args.focus_n,
@@ -297,13 +319,16 @@ def run_paper(args: argparse.Namespace) -> None:
         )
         for scenario, analysis_config in variants:
             sensitivity_rows.append(
-                run_sensitivity_scenario(
-                    dataset,
+                summarize_sensitivity_analysis(
+                    refit_periods(
+                        result.analysis,
+                        config=analysis_config,
+                        cache_dir=root / "robustness" / "cache" / name / scenario,
+                    ),
                     scenario=scenario,
                     config=analysis_config,
                     external_candidates=result.pseudolikelihood.triple_candidates,
                     external_theta=result.pseudolikelihood.triple_theta,
-                    cache_dir=root / "robustness" / "cache" / name / scenario,
                 )
             )
 
@@ -414,7 +439,9 @@ def add_synthetic_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--power-categories", type=int, default=10)
     parser.add_argument("--power-planted", type=int, default=8)
     parser.add_argument("--saturation-baskets", type=int, default=60000)
-    parser.add_argument("--saturation-seed", type=int, default=27)
+    parser.add_argument("--saturation-replicates", type=int, default=50)
+    parser.add_argument("--saturation-seed", type=int, default=10001, help="First training seed")
+    parser.add_argument("--saturation-evaluation-seed", type=int, default=20001, help="First evaluation seed")
 
 
 def build_parser() -> argparse.ArgumentParser:

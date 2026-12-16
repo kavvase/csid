@@ -124,8 +124,8 @@ def cardinality_confounding_experiment(
     """Demonstrate negative pair contamination from an omitted cardinality term.
 
     Every generating model has J_ij = 0 and no higher-order interactions.  Only
-    the global cardinality potential is strengthened.  Each sample is fitted by
-    an ordinary pairwise Ising model without alpha_|x| and by CSID-2.
+    the global cardinality potential is strengthened. Each sample compares raw
+    Ising, Ising centered with the CSID-2 information weights, and CSID-2.
     """
 
     rows: list[dict[str, float | int | str | bool]] = []
@@ -155,6 +155,7 @@ def cardinality_confounding_experiment(
             csid2 = _fit_csid2_dense(X)
             for method, estimate, converged in (
                 ("Ordinary pairwise Ising", ordinary.J, ordinary.success),
+                ("Centered pairwise Ising", _gauge_align(ordinary.J, csid2.gauge_weights), ordinary.success),
                 ("CSID-2", csid2.theta, csid2.converged),
             ):
                 estimate = np.asarray(estimate, dtype=float)
@@ -205,24 +206,32 @@ def plot_cardinality_confounding(summary: pd.DataFrame, path: str | Path) -> Non
     import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(1, 2, figsize=(11.0, 4.4))
+    methods = {
+        "Ordinary pairwise Ising": ("C0", "o", "--"),
+        "Centered pairwise Ising": ("C2", "s", ":"),
+        "CSID-2": ("C1", "^", "-"),
+    }
     for method, frame in summary.groupby("method", sort=False):
         data = frame.sort_values("mean_basket_size", ascending=False, kind="stable")
         x = data["mean_basket_size"].to_numpy(float)
+        color, marker, style = methods[str(method)]
         for ax, metric, label in (
             (axes[0], "mean_pair_coefficient", r"Mean pairwise estimate $\widehat{\theta}_{ij}$"),
             (axes[1], "rmse_to_zero", "RMSE"),
         ):
+            if ax is axes[0] and method == "Centered pairwise Ising":
+                continue
             y = data[metric].to_numpy(float)
             low = data[f"{metric}_ci_low"].to_numpy(float)
             high = data[f"{metric}_ci_high"].to_numpy(float)
-            ax.plot(x, y, marker="o", label=str(method))
-            ax.fill_between(x, low, high, alpha=0.15)
+            ax.plot(x, y, color=color, marker=marker, linestyle=style, label=str(method))
+            ax.fill_between(x, low, high, color=color, alpha=0.15)
             ax.set_xlabel("Mean basket size")
             ax.set_ylabel(label)
             ax.grid(alpha=0.25)
     axes[0].axhline(0.0, linestyle=":", linewidth=1.0)
-    handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="lower center", ncol=2, frameon=False)
+    handles, labels = axes[1].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=len(labels), frameon=False)
     fig.tight_layout(rect=(0, 0.10, 1, 1))
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -378,33 +387,30 @@ def plot_synthetic_detection_power(summary: pd.DataFrame, path: str | Path) -> N
     plt.close(fig)
 
 
+def _saturation_model() -> SyntheticModel:
+    return SyntheticModel(
+        n_categories=6,
+        alpha=default_alpha(6, strength=0.55),
+        h=np.asarray([-0.15, -0.10, -0.05, -0.20, -0.25, -0.30]),
+        pair={(0, 1): 0.8, (0, 2): 0.8, (1, 2): 0.8, (3, 4): 0.5, (4, 5): 0.3},
+        triple={(0, 1, 2): -1.2},
+        min_size=1,
+    )
+
+
 def saturation_deprojection_experiment(
     *,
     n_samples: int = 60_000,
     seed: int = 27,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Paper saturation experiment with known pair and triple coefficients."""
+    """Original single-sample saturation experiment retained for comparison."""
 
     from tempfile import TemporaryDirectory
 
     from .analysis import AnalysisConfig, fit_generated_candidates
     from .correction import corrected_pair_fit
 
-    C = 6
-    pairs = tuple(combinations(range(C), 2))
-    true_pairs = {pair: 0.0 for pair in pairs}
-    for pair in ((0, 1), (0, 2), (1, 2)):
-        true_pairs[pair] = 0.8
-    true_pairs[(3, 4)] = 0.5
-    true_pairs[(4, 5)] = 0.3
-    model = SyntheticModel(
-        n_categories=C,
-        alpha=default_alpha(C, strength=0.55),
-        h=np.asarray([-0.15, -0.10, -0.05, -0.20, -0.25, -0.30]),
-        pair=true_pairs,
-        triple={(0, 1, 2): -1.2},
-        min_size=1,
-    )
+    model = _saturation_model()
     X = sample_loglinear(model, int(n_samples), seed=seed)
     dataset = SparseBasketDataset.from_dense(X, name="saturation")
     config = AnalysisConfig(
@@ -428,7 +434,7 @@ def saturation_deprojection_experiment(
     ).corrected_fit
 
     raw_truth = np.asarray(
-        [float(true_pairs.get(as_pair(pair), 0.0)) for pair in bundle.fit2.candidates],
+        [float(model.pair.get(as_pair(pair), 0.0)) for pair in bundle.fit2.candidates],
         dtype=np.float64,
     )
     truth = _gauge_align(raw_truth, bundle.fit2.mu)
@@ -456,3 +462,109 @@ def saturation_deprojection_experiment(
         }
     )
     return summary, detail
+
+
+def saturation_recovery_experiment(
+    *,
+    n_samples: int = 60_000,
+    replicates: int = 50,
+    seed: int = 10_001,
+    evaluation_seed: int = 20_001,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Estimate triples and evaluate pair recovery on independent samples."""
+
+    from .correction import corrected_pair_fit
+
+    if replicates < 1 or abs(seed - evaluation_seed) < replicates:
+        raise ValueError("Use at least one replicate and nonoverlapping train/evaluation seed ranges")
+    model = _saturation_model()
+    pairs = np.asarray(list(combinations(range(model.n_categories), 2)), dtype=np.int32)
+    triples = np.asarray(list(combinations(range(model.n_categories), 3)), dtype=np.int32)
+    triple_keys = list(map(as_triple, triples))
+    pair_truth = np.asarray([model.pair.get(as_pair(pair), 0.0) for pair in pairs])
+    triple_truth = np.asarray([model.triple.get(triple, 0.0) for triple in triple_keys])
+    unadjusted = "CSID-2"
+    weighted_average = "Reweighted CSID-2 (weighted-average triples)"
+    csid_adjustment = "Reweighted CSID-2 (CSID-3 triples)"
+    oracle = "Reweighted CSID-2 (oracle triples)"
+
+    rows = []
+    for index in range(replicates):
+        train = SparseBasketDataset.from_dense(sample_loglinear(model, n_samples, seed=seed + index))
+        evaluate = SparseBasketDataset.from_dense(sample_loglinear(model, n_samples, seed=evaluation_seed + index))
+        train_counts = count_for_candidates(
+            train,
+            pair_candidates=pairs,
+            triple_candidates=triples,
+            base_scan=scan_pairs(train, count_pair_totals=False),
+        )
+        evaluation_counts = count_for_candidates(
+            evaluate,
+            pair_candidates=pairs,
+            triple_candidates=np.empty((0, 3), dtype=np.int32),
+            base_scan=scan_pairs(evaluate, count_pair_totals=False),
+        )
+        fit3 = fit_csid(build_contrast_matrix(train_counts, k=3, min_rest_size=1), ridge=1.0)
+        fit2 = fit_csid(build_contrast_matrix(evaluation_counts, k=2, min_rest_size=1), ridge=1.0)
+        truth = _gauge_align(pair_truth, fit2.gauge_weights)
+        estimates = {unadjusted: fit2.theta}
+        for method, theta in (
+            (weighted_average, _gauge_align(fit3.raw_contrast, fit3.gauge_weights)),
+            (csid_adjustment, fit3.theta),
+            (oracle, _gauge_align(triple_truth, fit3.gauge_weights)),
+        ):
+            adjusted = corrected_pair_fit(
+                evaluate,
+                evaluation_counts,
+                fit2,
+                fit3,
+                theta_override=dict(zip(triple_keys, theta, strict=True)),
+                min_rest_size=1,
+            ).corrected_fit
+            estimates[method] = adjusted.theta
+        for method, theta in estimates.items():
+            rows.append(
+                {
+                    "replicate": index + 1,
+                    "train_seed": seed + index,
+                    "evaluation_seed": evaluation_seed + index,
+                    "method": method,
+                    "rmse": float(np.sqrt(np.mean((theta - truth) ** 2))),
+                    "pearson": float(np.corrcoef(theta, truth)[0, 1]),
+                }
+            )
+    detail = pd.DataFrame(rows)
+    summary_rows = []
+    for method, group in detail.groupby("method", sort=False):
+        mean, _, low, high = _mean_ci(group["rmse"].to_numpy(float))
+        summary_rows.append(
+            {
+                "method": method,
+                "mean_rmse": mean,
+                "rmse_mc_ci_low": low,
+                "rmse_mc_ci_high": high,
+                "mean_pearson": float(group["pearson"].mean()),
+            }
+        )
+    rmse = detail.pivot(index="replicate", columns="method", values="rmse")
+    difference_rows = []
+    for method, comparator in (
+        (csid_adjustment, weighted_average),
+        (csid_adjustment, unadjusted),
+        (weighted_average, unadjusted),
+        (csid_adjustment, oracle),
+    ):
+        differences = rmse[method] - rmse[comparator]
+        mean, _, low, high = _mean_ci(differences.to_numpy(float))
+        difference_rows.append(
+            {
+                "method": method,
+                "comparator": comparator,
+                "mean_paired_difference": mean,
+                "mc_ci_low": low,
+                "mc_ci_high": high,
+                "lower_rmse_replicates": int((differences < 0).sum()),
+                "replicates": replicates,
+            }
+        )
+    return pd.DataFrame(summary_rows), detail, pd.DataFrame(difference_rows)

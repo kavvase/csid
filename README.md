@@ -17,6 +17,7 @@ Reproduction code for **Cardinality-Stratified Interaction Decomposition (CSID)*
 | `concordance.py` | Cross-period CCC validation and plot helpers |
 | `correction.py` | Third-order deprojection of pair effects |
 | `synthetic.py` | Cardinality confounding, detection, and saturation experiments |
+| `centering_validation.py` | Population and finite-sample comparisons of centered baselines and CSID |
 | `ising.py` | Small exact pairwise-Ising benchmark for synthetic audits |
 | `paper.py` | One-dataset paper analysis and CSV exports |
 | `universe.py` | Instacart item-universe expansion robustness audit |
@@ -62,6 +63,7 @@ Expected outputs include:
 ```text
 outputs/paper-run/
 ├── synthetic/
+│   └── centering_validation/
 ├── complete-journey/
 ├── ta-feng/
 ├── instacart/
@@ -76,11 +78,19 @@ hours on a laptop. Each dataset directory also contains
 `full_transfer_summary.csv`; consolidated sensitivity and scaling results are
 written under `robustness/` and `item-universe-expansion/candidate-scaling/`.
 
-To refresh the tracked manuscript figures and table CSVs directly from this run:
+To refresh the tracked figures and table CSVs directly from this run:
 
 ```bash
 uv run csid figures --results-root outputs/paper-run --output figures
 ```
+
+The `csid synthetic` command also runs the centering validation and writes the
+simulation results and diagnostics to `centering_validation/` within its
+output directory. The figure export uses these results to write the
+soft-cap figure (`figures/centering_validation_soft_cap.pdf` and `.png`),
+the population comparison table
+(`figures/tables/table14_centering_population.csv`), and the
+finite-sample RMSE and paired comparisons in `figures/tables/`.
 
 ## Quality checks
 

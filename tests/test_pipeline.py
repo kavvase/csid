@@ -1,8 +1,12 @@
+import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
+from csid import centering_validation
 from csid.analysis import AnalysisConfig
+from csid.cli import main
 from csid.data import SparseBasketDataset
 from csid.figures import build_paper_outputs
 from csid.paper import PaperConfig, run_dataset
@@ -101,5 +105,33 @@ def test_end_to_end_outputs(tmp_path):
     assert table6.exists()
     assert table7.exists()
     assert "pl_ccc" in table6.read_text(encoding="utf-8").splitlines()[0]
+    assert "wa_ccc" in table6.read_text(encoding="utf-8").splitlines()[0]
     assert "pl_pearson" in table7.read_text(encoding="utf-8").splitlines()[0]
     assert (root / "paper" / "tables" / "table9_pair_deprojection_transfer.csv").exists()
+
+
+def test_synthetic_cli_exports_appendix_c(tmp_path, monkeypatch):
+    monkeypatch.setattr(centering_validation, "REPLICATES", 2)
+    root = tmp_path / "results"
+    figures = tmp_path / "figures"
+    main([
+        "synthetic", "--output", str(root / "synthetic"),
+        "--cardinality-strengths", "0,0.8", "--cardinality-replicates", "2", "--cardinality-baskets", "1800",
+        "--effect-sizes", "0.2", "--power-replicates", "2", "--power-baskets", "1000",
+        "--saturation-replicates", "2", "--saturation-baskets", "3000",
+    ])
+    main(["figures", "--results-root", str(root), "--output", str(figures)])
+
+    manifest = json.loads((figures / "manifest.json").read_text(encoding="utf-8"))
+    figure = Path(manifest["figureC1"])
+    assert figure.is_file()
+    assert figure.with_suffix(".pdf").is_file()
+    tables = Path(manifest["tables"])
+    population = pd.read_csv(tables / "table14_centering_population.csv")
+    finite = pd.read_csv(tables / "appendix_centering_finite_sample_rmse.csv")
+    paired = pd.read_csv(tables / "appendix_centering_finite_sample_paired.csv")
+    assert len(population) == 20
+    assert set(population["potential"]) == {"S"}
+    assert set(finite["condition"]) == set(paired["condition"]) == {"B2"}
+    assert set(finite["n_baskets"]) == {10_000, 100_000, 1_000_000}
+    assert (tables / "table3_saturation_paired_differences.csv").is_file()

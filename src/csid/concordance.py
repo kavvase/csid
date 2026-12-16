@@ -165,7 +165,22 @@ def build_transfer_layers(
                     }
                 )
             rows.append(row)
-    return pd.DataFrame(rows)
+    frame = pd.DataFrame(rows)
+    if not frame.empty:
+        keys = ["|".join(map(str, triple)) for triple in common]
+        raw = fit_h1.raw_contrast[q1]
+        # Use all informative H1 layers, even when a layer is unevaluable in H2.
+        h1_weights = fit_h1.table.weights[q1]
+        shared = np.divide(
+            h1_weights @ fit_h1.beta, mu, out=np.zeros_like(mu), where=mu > 0
+        )
+        frame["wa_theta_h1"] = frame["candidate"].map(dict(zip(keys, raw, strict=True)))
+        frame["wa_shared_h1"] = frame["candidate"].map(dict(zip(keys, shared, strict=True)))
+        frame["wa_prediction"] = _permuted_predictions(frame, dict(zip(keys, raw, strict=True)))
+        frame["wa_without_shared_prediction"] = _permuted_predictions(
+            frame, dict(zip(keys, raw - shared, strict=True))
+        )
+    return frame
 
 
 def _metric_row(frame: pd.DataFrame, threshold: float) -> dict[str, float | int]:
@@ -317,8 +332,16 @@ def _benchmark_metric_row(
         "selected_triples": int(selected["candidate"].nunique()),
         "n_layers": int(len(selected)),
     }
+    prediction_columns = {
+        "baseline": "baseline_prediction",
+        "csid": "csid3_prediction",
+        "pl": "pl_prediction",
+    }
+    if "wa_prediction" in layers:
+        prediction_columns["wa"] = "wa_prediction"
+        prediction_columns["wa_without_shared"] = "wa_without_shared_prediction"
     if selected.empty:
-        for prefix in ("baseline", "csid", "pl"):
+        for prefix in prediction_columns:
             row[f"{prefix}_ccc"] = float("nan")
             row[f"{prefix}_pearson"] = float("nan")
             row[f"{prefix}_bias_correction"] = float("nan")
@@ -326,14 +349,16 @@ def _benchmark_metric_row(
         row["csid_minus_pl_ccc"] = float("nan")
         row["csid_delta_ccc"] = float("nan")
         row["pl_delta_ccc"] = float("nan")
+        if "wa" in prediction_columns:
+            for name in ("csid_minus_wa_ccc", "wa_shared_sd_ratio", "wa_csid_weighted_pearson"):
+                row[name] = float("nan")
         return row
 
     observed = selected["observed_h2_lambda"].to_numpy(float)
     weights = selected["information_weight"].to_numpy(float)
     metrics = {
-        "baseline": weighted_ccc(observed, selected["baseline_prediction"].to_numpy(float), weights),
-        "csid": weighted_ccc(observed, selected["csid3_prediction"].to_numpy(float), weights),
-        "pl": weighted_ccc(observed, selected["pl_prediction"].to_numpy(float), weights),
+        prefix: weighted_ccc(observed, selected[column].to_numpy(float), weights)
+        for prefix, column in prediction_columns.items()
     }
     for prefix, values in metrics.items():
         for key in ("ccc", "pearson", "bias_correction", "rmse"):
@@ -341,6 +366,18 @@ def _benchmark_metric_row(
     row["csid_minus_pl_ccc"] = float(metrics["csid"]["ccc"] - metrics["pl"]["ccc"])
     row["csid_delta_ccc"] = float(metrics["csid"]["ccc"] - metrics["baseline"]["ccc"])
     row["pl_delta_ccc"] = float(metrics["pl"]["ccc"] - metrics["baseline"]["ccc"])
+    if "wa" in metrics:
+        row["csid_minus_wa_ccc"] = float(metrics["csid"]["ccc"] - metrics["wa"]["ccc"])
+        triples = selected.drop_duplicates("candidate")
+        mu = triples["mu_h1"].to_numpy(float)
+        theta = triples["theta_h1"].to_numpy(float)
+        shared = triples["wa_shared_h1"].to_numpy(float)
+        var_theta = float(np.average((theta - np.average(theta, weights=mu)) ** 2, weights=mu))
+        var_shared = float(np.average((shared - np.average(shared, weights=mu)) ** 2, weights=mu))
+        row["wa_shared_sd_ratio"] = float(np.sqrt(var_shared / var_theta)) if var_theta > 0 else float("nan")
+        row["wa_csid_weighted_pearson"] = weighted_ccc(
+            triples["wa_theta_h1"].to_numpy(float), theta, mu
+        )["pearson"]
     return row
 
 
@@ -713,6 +750,16 @@ def plot_concordance_thresholds(
                 linestyle="-.",
                 label="Cardinality-aware pseudolikelihood",
             )
+            if "wa_ccc" in data:
+                ax.plot(
+                    data[x_column],
+                    data["wa_ccc"],
+                    marker="s",
+                    markersize=5,
+                    markerfacecolor="none",
+                    linestyle=":",
+                    label="Weighted-average contrasts",
+                )
         ax.set_title(name, fontsize=18)
         ax.set_xlabel(
             "H1 information retained fraction"
@@ -728,13 +775,13 @@ def plot_concordance_thresholds(
         handles,
         labels,
         loc="lower center",
-        ncol=3 if any("pl_ccc" in frame for _, frame in valid) else 2,
+        ncol=2 if len(labels) == 4 else len(labels),
         frameon=False,
         bbox_to_anchor=(0.5, -0.02),
-        fontsize=16,
+        fontsize=14,
         markerscale=1.5,
     )
-    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    fig.tight_layout(rect=(0, 0.11 if len(labels) == 4 else 0.06, 1, 1))
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, dpi=180, bbox_inches="tight")

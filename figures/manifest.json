@@ -4,5 +4,6 @@
   "figure3": "figures/concordance_threshold_validation.png",
   "figure4": "figures/conditional_odds_lambda_validation.png",
   "figure5": "figures/item_universe_expansion.png",
-  "tables": "figures/tables"
+  "tables": "figures/tables",
+  "figureC1": "figures/centering_validation_soft_cap.png"
 }

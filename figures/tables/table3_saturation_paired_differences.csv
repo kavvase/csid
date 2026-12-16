@@ -1,0 +1,5 @@
+method,comparator,mean_paired_difference,mc_ci_low,mc_ci_high,lower_rmse_replicates,replicates
+Reweighted CSID-2 (CSID-3 triples),Reweighted CSID-2 (weighted-average triples),-0.0007679516607084,-0.0010171863039964,-0.0005187170174204,41,50
+Reweighted CSID-2 (CSID-3 triples),CSID-2,-0.1592633616429848,-0.1631368825609299,-0.1553898407250398,50,50
+Reweighted CSID-2 (weighted-average triples),CSID-2,-0.1584954099822764,-0.1623295716984904,-0.1546612482660624,50,50
+Reweighted CSID-2 (CSID-3 triples),Reweighted CSID-2 (oracle triples),0.0137653921491041,0.0109601788292627,0.0165706054689455,6,50

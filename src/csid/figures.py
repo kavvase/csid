@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from .centering_validation import SAMPLE_SIZES, SOFT_CAP_CASE
 from .concordance import plot_concordance_thresholds, plot_conditional_odds
 from .synthetic import plot_cardinality_confounding, plot_synthetic_detection_power
 from .universe import build_item_universe_coefficient_comparisons, plot_item_universe_coefficient_scatter
@@ -81,6 +82,44 @@ def _pair_example(frame: pd.DataFrame, a: str, b: str) -> pd.DataFrame:
     return frame[keep].head(1)
 
 
+def _plot_soft_cap_rmse(population: pd.DataFrame, finite: pd.DataFrame, output: Path) -> None:
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    styles = (("#0072B2", "o"), ("#00866A", "^"), ("#B64B00", "s"))
+    pair_methods = ("Centered Ising", "Centered WA-2", "CSID-2")
+    triple_methods = ("Centered WA-3", "CSID-3")
+    figure, axes = plt.subplots(1, 2, figsize=(7.4, 2.85), sharex=True, sharey=True)
+    figure.subplots_adjust(left=0.112, right=0.979, top=0.891, bottom=0.28, wspace=0.13)
+    axes[0].set_title("Pair coefficients", fontsize=10)
+    axes[1].set_title("Triple coefficients", fontsize=10)
+    axes[0].set_ylabel("Coefficient RMSE", fontsize=9)
+    for axis, methods, panel_styles in zip(axes, (pair_methods, triple_methods), (styles, styles[1:]), strict=True):
+        axis.set(xscale="log", yscale="log")
+        for method, (color, marker) in zip(methods, panel_styles, strict=True):
+            data = finite.loc[finite["method"].eq(method)].sort_values("n_baskets")
+            mean = data["mean"].to_numpy()
+            axis.errorbar(
+                data["n_baskets"], mean, yerr=[mean - data["mc_low"], data["mc_high"] - mean],
+                fmt=f"{marker}-", color=color, markersize=4, linewidth=1.15, elinewidth=0.8, capsize=2.5,
+            )
+            floor = population.loc[population["method"].eq(method), "mean"].item()
+            if floor >= 1.0e-10:
+                axis.axhline(floor, linestyle=":", linewidth=0.8, color=color, alpha=0.85)
+        axis.set_xticks(SAMPLE_SIZES, [r"$10^4$", r"$10^5$", r"$10^6$"])
+        axis.tick_params(labelsize=8)
+        axis.grid(axis="y", alpha=0.24)
+    figure.supxlabel("Number of baskets", y=0.107, fontsize=9)
+    legend = [Line2D([], [], color=color, marker=marker) for color, marker in styles]
+    figure.legend(
+        legend, ("Centered Ising", "Centered WA", "CSID"), loc="lower center",
+        bbox_to_anchor=(0.5, -0.013), ncol=3, frameon=False, fontsize=9,
+    )
+    figure.savefig(output, dpi=180)
+    figure.savefig(output.with_suffix(".pdf"))
+    plt.close(figure)
+
+
 def build_paper_outputs(results_root: str | Path, output_dir: str | Path) -> dict[str, str]:
     root, output = Path(results_root), Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -91,22 +130,27 @@ def build_paper_outputs(results_root: str | Path, output_dir: str | Path) -> dic
     cardinality = _read(synthetic / "cardinality_confounding_summary.csv")
     power = _read(synthetic / "detection_summary.csv")
     saturation = _read(synthetic / "saturation_summary.csv")
+    saturation_paired = _read(synthetic / "saturation_paired_differences.csv")
     if not cardinality.empty:
         plot_cardinality_confounding(cardinality, output / "cardinality_confounding.png")
         cardinality.to_csv(tables / "table1_cardinality_confounding.csv", index=False)
     if not power.empty:
         plot_synthetic_detection_power(power, output / "synthetic_detection_power.png")
+        plot_synthetic_detection_power(power, output / "synthetic_detection_power.pdf")
         power.to_csv(tables / "table2_synthetic_detection.csv", index=False)
     if not saturation.empty:
         saturation.assign(
             method=saturation["method"].replace({"CSID-3 deprojected": "Reweighted CSID-2"})
         ).to_csv(tables / "table3_saturation_recovery.csv", index=False)
+    if not saturation_paired.empty:
+        saturation_paired.to_csv(tables / "table3_saturation_paired_differences.csv", index=False)
 
     sweeps: dict[str, pd.DataFrame] = {}
     examples: dict[str, pd.DataFrame] = {}
     metadata_rows: list[dict[str, object]] = []
     stability_rows: list[dict[str, object]] = []
     concordance_rows: list[dict[str, object]] = []
+    average_diagnostic_rows: list[dict[str, object]] = []
     decomposition_rows: list[dict[str, object]] = []
     full_transfer_rows: list[dict[str, object]] = []
     correction_rows: list[pd.DataFrame] = []
@@ -173,12 +217,24 @@ def build_paper_outputs(results_root: str | Path, output_dir: str | Path) -> dic
                     "n_layers": int(row["n_layers"]),
                     "baseline_ccc": row["baseline_ccc"],
                     "pl_ccc": row["pl_ccc"],
+                    "wa_ccc": row.get("wa_ccc", float("nan")),
                     "csid_ccc": row["csid_ccc"],
+                    "csid_minus_wa_ccc": row.get("csid_minus_wa_ccc", float("nan")),
                     "csid_minus_pl_ccc": row["csid_minus_pl_ccc"],
                     "loco_min": loco_min,
                     "loco_max": loco_max,
                 }
             )
+            if "wa_shared_sd_ratio" in row:
+                average_diagnostic_rows.append(
+                    {
+                        "dataset": label,
+                        **{key: row[key] for key in (
+                            "wa_shared_sd_ratio", "wa_csid_weighted_pearson",
+                            "wa_ccc", "wa_without_shared_ccc", "csid_ccc",
+                        )},
+                    }
+                )
             decomposition_rows.append(
                 {
                     "dataset": label,
@@ -233,6 +289,8 @@ def build_paper_outputs(results_root: str | Path, output_dir: str | Path) -> dic
     pd.DataFrame(stability_rows).to_csv(tables / "table5_stability.csv", index=False)
     if concordance_rows:
         pd.DataFrame(concordance_rows).to_csv(tables / "table6_concordance.csv", index=False)
+    if average_diagnostic_rows:
+        pd.DataFrame(average_diagnostic_rows).to_csv(tables / "weighted_average_diagnostic.csv", index=False)
     if decomposition_rows:
         pd.DataFrame(decomposition_rows).to_csv(
             tables / "table7_concordance_decomposition.csv",
@@ -253,8 +311,11 @@ def build_paper_outputs(results_root: str | Path, output_dir: str | Path) -> dic
 
     universe = root / "item-universe-expansion"
     audit_png = universe / "item_universe_expansion.png"
+    audit_pdf = audit_png.with_suffix(".pdf")
     if audit_png.exists():
         shutil.copy2(audit_png, output / "item_universe_expansion.png")
+        if audit_pdf.exists():
+            shutil.copy2(audit_pdf, output / "item_universe_expansion.pdf")
     else:
         coefficients = _read(universe / "item_universe_coefficients.csv")
         if not coefficients.empty:
@@ -283,5 +344,20 @@ def build_paper_outputs(results_root: str | Path, output_dir: str | Path) -> dic
         "figure5": str(output / "item_universe_expansion.png"),
         "tables": str(tables),
     }
+    centering_dir = synthetic / "centering_validation"
+    if centering_dir.is_dir():
+        condition, potential, sigma = SOFT_CAP_CASE
+        population = pd.read_csv(centering_dir / "population_rmse.csv")
+        finite = pd.read_csv(centering_dir / "finite_sample_rmse.csv")
+        paired = pd.read_csv(centering_dir / "finite_sample_paired.csv")
+        population = population.loc[population["potential"].eq(potential)]
+        finite = finite.loc[finite["condition"].eq(condition)]
+        paired = paired.loc[paired["condition"].eq(condition)]
+        population.to_csv(tables / "table14_centering_population.csv", index=False)
+        finite.to_csv(tables / "appendix_centering_finite_sample_rmse.csv", index=False)
+        paired.to_csv(tables / "appendix_centering_finite_sample_paired.csv", index=False)
+        figure_c1 = output / "centering_validation_soft_cap.png"
+        _plot_soft_cap_rmse(population.loc[population["sigma_h"].eq(sigma)], finite, figure_c1)
+        manifest["figureC1"] = str(figure_c1)
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest

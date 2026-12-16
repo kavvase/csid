@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from itertools import combinations
 
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import minimize, root
 from scipy.special import logsumexp
 
 
@@ -49,6 +49,8 @@ def fit_pairwise_ising_exact(
     l2: float = 1.0e-5,
     max_iter: int = 1_000,
     tol: float = 1.0e-8,
+    sample_weight: np.ndarray | None = None,
+    polish: bool = False,
 ) -> PairwiseIsingFit:
     """Fit an ordinary pairwise Ising model on the observed nonempty support.
 
@@ -58,7 +60,10 @@ def fit_pairwise_ising_exact(
 
     It deliberately omits a cardinality potential.  The routine is used only
     to demonstrate how an omitted basket-size structure contaminates pairwise
-    couplings in small synthetic systems.
+    couplings in small synthetic systems. Row weights can be state frequencies
+    or probability masses. The ridge coefficient applies to both fields and
+    pairs in the mean negative log likelihood. Moment refinement is available
+    for audits that need smaller gradient residuals than L-BFGS-B's default.
     """
 
     X = np.asarray(X, dtype=np.uint8)
@@ -69,18 +74,31 @@ def fit_pairwise_ising_exact(
         raise ValueError("Exact pairwise-Ising fitting is limited to C <= 14")
     if np.any(X.sum(axis=1) < int(min_size)):
         raise ValueError("X contains baskets outside the requested state space")
+    if sample_weight is not None:
+        sample_weight = np.asarray(sample_weight, dtype=float)
+        if (
+            sample_weight.shape != (len(X),)
+            or not np.all(np.isfinite(sample_weight) & (sample_weight >= 0))
+            or not np.any(sample_weight > 0)
+        ):
+            raise ValueError("sample_weight must contain finite nonnegative weights with positive total")
+        sample_weight = sample_weight / sample_weight.max()
 
     single_states, pairs, pair_states = _state_features(C, int(min_size))
     state_features = np.concatenate([single_states, pair_states], axis=1)
     empirical_pairs = np.asarray(
-        [np.mean(X[:, int(i)] * X[:, int(j)]) for i, j in pairs], dtype=float
+        [np.average(X[:, int(i)] * X[:, int(j)], weights=sample_weight) for i, j in pairs],
+        dtype=float,
     )
-    empirical = np.concatenate([X.mean(axis=0, dtype=float), empirical_pairs])
+    empirical = np.concatenate([np.average(X, axis=0, weights=sample_weight), empirical_pairs])
 
-    def objective(parameters: np.ndarray) -> tuple[float, np.ndarray]:
+    def state_law(parameters: np.ndarray) -> tuple[float, np.ndarray]:
         energy = state_features @ parameters
         log_z = float(logsumexp(energy))
-        probabilities = np.exp(energy - log_z)
+        return log_z, np.exp(energy - log_z)
+
+    def objective(parameters: np.ndarray) -> tuple[float, np.ndarray]:
+        log_z, probabilities = state_law(parameters)
         model_mean = probabilities @ state_features
         value = log_z - float(np.dot(parameters, empirical))
         gradient = model_mean - empirical
@@ -102,12 +120,35 @@ def fit_pairwise_ising_exact(
             "maxls": 50,
         },
     )
-    gradient_inf_norm = float(np.linalg.norm(np.asarray(result.jac), ord=np.inf))
-    success = bool(
-        np.isfinite(result.fun)
-        and gradient_inf_norm <= max(1.0e-4, 10.0 * float(tol))
-    )
     parameters = np.asarray(result.x, dtype=float)
+    value = float(result.fun)
+    gradient_inf_norm = float(np.linalg.norm(np.asarray(result.jac), ord=np.inf))
+    message = str(result.message)
+    if polish:
+        def hessian(theta: np.ndarray) -> np.ndarray:
+            _, probabilities = state_law(theta)
+            centered = state_features - probabilities @ state_features
+            curvature = centered.T @ (probabilities[:, None] * centered)
+            if l2 > 0:
+                curvature += l2 * np.eye(len(theta))
+            return np.asarray(curvature, dtype=float)
+
+        refined = root(
+            lambda theta: objective(theta)[1],
+            parameters,
+            jac=hessian,
+            options={"xtol": float(tol)},
+        )
+        refined_value, refined_gradient = objective(refined.x)
+        refined_norm = float(np.linalg.norm(refined_gradient, ord=np.inf))
+        if np.isfinite(refined_value) and refined_norm < gradient_inf_norm:
+            parameters = np.asarray(refined.x, dtype=float)
+            value = refined_value
+            gradient_inf_norm = refined_norm
+            message = str(refined.message)
+
+    gradient_limit = 10.0 * float(tol) if polish else max(1.0e-4, 10.0 * float(tol))
+    success = bool(np.isfinite(value) and gradient_inf_norm <= gradient_limit)
     return PairwiseIsingFit(
         n_categories=C,
         min_size=int(min_size),
@@ -115,7 +156,7 @@ def fit_pairwise_ising_exact(
         pairs=pairs,
         J=parameters[C:].copy(),
         success=success,
-        message=str(result.message),
+        message=message,
         iterations=int(result.nit),
         gradient_inf_norm=gradient_inf_norm,
     )

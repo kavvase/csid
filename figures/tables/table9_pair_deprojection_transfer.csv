@@ -1,7 +1,7 @@
 dataset,comparison,n_pairs,pearson,spearman
-Complete Journey,H1 theta on H2 vs H2 theta on H2,190,0.6879315966501046,0.6591618662712628
-Complete Journey,H1 theta on H2 vs full-data correction,190,0.9062309068682988,0.8917678139502334
-Ta-Feng,H1 theta on H2 vs H2 theta on H2,190,0.695263270903751,0.6702209275369927
-Ta-Feng,H1 theta on H2 vs full-data correction,190,0.9035647922538128,0.8934334090024363
-Instacart,H1 theta on H2 vs H2 theta on H2,190,0.8144930471384381,0.7581860410187774
-Instacart,H1 theta on H2 vs full-data correction,190,0.9445060960846002,0.9265353610903352
+Complete Journey,H1 theta on H2 vs H2 theta on H2,190,0.6979914134098384,0.678555901096546
+Complete Journey,H1 theta on H2 vs full-data correction,190,0.9143765510973904,0.9066706906883264
+Ta-Feng,H1 theta on H2 vs H2 theta on H2,190,0.7122338985945437,0.6982578610575303
+Ta-Feng,H1 theta on H2 vs full-data correction,190,0.9157193571327914,0.9066042068522092
+Instacart,H1 theta on H2 vs H2 theta on H2,190,0.8206213881792361,0.7712658609875476
+Instacart,H1 theta on H2 vs full-data correction,190,0.9485353694431544,0.9331400053362028
